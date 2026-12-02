@@ -7,20 +7,15 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from prepare_data import ROOT, image_bounds, summarize_points
 
-SAMPLE_ID = "d23f2dd5e5da4013a50f537c8025fc38_CAM_FRONT"
+SAMPLE_IDS = {
+    "car": "d23f2dd5e5da4013a50f537c8025fc38_CAM_FRONT",
+    "pedestrian": "cefb2a06a7f342bda4bd1a4ecec8fa87_CAM_FRONT",
+}
 
 
-def main():
-    prepared = ROOT / "data" / "prepared"
-    assets = ROOT / "runs" / "poster-assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    with (prepared / "samples.csv").open(newline="", encoding="utf-8") as manifest:
-        row = next((row for row in csv.DictReader(manifest) if row["sample_id"] == SAMPLE_ID), None)
-    if row is None:
-        raise ValueError("Rebuild the prepared dataset with prepare_data.py and the default settings.")
-
-    nusc = NuScenes(version="v1.0-mini", dataroot=str(ROOT / "data" / "nuScenes"), verbose=False)
-    annotation_token = SAMPLE_ID.split("_", 1)[0]
+def render_example(nusc, prepared, assets, row):
+    label = row["label"]
+    annotation_token = row["sample_id"].split("_", 1)[0]
     annotation = nusc.get("sample_annotation", annotation_token)
     sample = nusc.get("sample", annotation["sample_token"])
     camera_token = sample["data"][row["camera"]]
@@ -36,8 +31,8 @@ def main():
         crop = image.convert("RGB").resize((160, 160), Image.Resampling.BILINEAR)
     clean = crop.resize((480, 480), Image.Resampling.BICUBIC)
     blur = crop.filter(ImageFilter.GaussianBlur(10)).resize((480, 480), Image.Resampling.BICUBIC)
-    clean.save(assets / "clean.png")
-    blur.save(assets / "blur.png")
+    clean.save(assets / f"{label}-clean.png")
+    blur.save(assets / f"{label}-blur.png")
 
     overlay = Image.blend(clean, Image.new("RGB", clean.size, "#112331"), 0.40)
     draw = ImageDraw.Draw(overlay)
@@ -46,7 +41,24 @@ def main():
         u = (x - x0) * 480 / (x1 - x0)
         v = (y - y0) * 480 / (y1 - y0)
         draw.ellipse((u - 3, v - 3, u + 3, v + 3), fill="#62f4e8")
-    overlay.save(assets / "lidar.png")
+    overlay.save(assets / f"{label}-lidar.png")
+
+
+def main():
+    prepared = ROOT / "data" / "prepared"
+    assets = ROOT / "runs" / "poster-assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    with (prepared / "samples.csv").open(newline="", encoding="utf-8") as manifest:
+        rows = {
+            row["label"]: row for row in csv.DictReader(manifest)
+            if row["sample_id"] == SAMPLE_IDS.get(row["label"])
+        }
+    if rows.keys() != SAMPLE_IDS.keys():
+        raise ValueError("Rebuild the prepared dataset with prepare_data.py and the default settings.")
+
+    nusc = NuScenes(version="v1.0-mini", dataroot=str(ROOT / "data" / "nuScenes"), verbose=False)
+    for row in rows.values():
+        render_example(nusc, prepared, assets, row)
     print(f"Saved the poster examples to {assets}.")
 
 
