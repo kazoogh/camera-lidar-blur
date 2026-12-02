@@ -14,6 +14,7 @@ import torch
 from PIL import Image, ImageFilter
 from sklearn.metrics import accuracy_score, f1_score, recall_score
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
 
@@ -51,7 +52,7 @@ def load_encoder(device):
 
 
 @torch.inference_mode()
-def encode(directory, rows, blur_radius, encoder, device, batch_size):
+def encode(directory, rows, blur_radius, encoder, device, batch_size, encoder_size=IMAGE_SIZE):
     batches = DataLoader(
         CropDataset(directory, rows, blur_radius),
         batch_size=batch_size,
@@ -59,10 +60,12 @@ def encode(directory, rows, blur_radius, encoder, device, batch_size):
     )
     mean = torch.tensor([0.485, 0.456, 0.406], device=device)[None, :, None, None]
     std = torch.tensor([0.229, 0.224, 0.225], device=device)[None, :, None, None]
-    features = [
-        encoder((images.to(device, non_blocking=True).float() / 255 - mean) / std).cpu()
-        for images in batches
-    ]
+    features = []
+    for images in batches:
+        images = images.to(device, non_blocking=True).float() / 255
+        if encoder_size != IMAGE_SIZE:
+            images = F.interpolate(images, size=(encoder_size, encoder_size), mode="bilinear", align_corners=False)
+        features.append(encoder((images - mean) / std).float().cpu())
     return torch.cat(features).clone()
 
 
@@ -93,24 +96,34 @@ def metrics(labels, predictions):
     return {
         "macro_f1": float(f1_score(labels, predictions, labels=[0, 1], average="macro", zero_division=0)),
         "pedestrian_recall": float(recall_score(labels, predictions, pos_label=1, zero_division=0)),
+        "car_recall": float(recall_score(labels, predictions, pos_label=0, zero_division=0)),
         "accuracy": float(accuracy_score(labels, predictions)),
     }
 
 
-def fit_head(train_x, train_y, validation_x, validation_y, device, epochs, seed, name):
+def fit_head(train_x, train_y, validation_x, validation_y, device, epochs, seed, name, *, verbose=True):
     torch.manual_seed(seed)
-    model = make_head(train_x.shape[1]).to(device)
+    model = make_head(train_x.shape[-1]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
     class_weights = train_y.bincount(minlength=len(CLASSES)).float().reciprocal()
     loss_function = nn.CrossEntropyLoss(weight=class_weights.to(device))
-    batches = DataLoader(
-        TensorDataset(train_x, train_y),
-        batch_size=64,
-        shuffle=True,
-        generator=torch.Generator().manual_seed(seed),
-    )
+    shuffle_generator = torch.Generator().manual_seed(seed)
+    augmented = train_x.ndim == 3
+    if augmented:
+        # A random starting severity per crop covers every severity once in each cycle.
+        crop_indices = torch.arange(len(train_y))
+        severity_count = train_x.shape[0]
+        offsets = torch.randint(severity_count, (len(train_y),), generator=torch.Generator().manual_seed(seed))
     best_score = -1.0
     for epoch in range(1, epochs + 1):
+        epoch_features = train_x
+        if augmented:
+            severity = (offsets + epoch - 1) % severity_count
+            epoch_features = train_x[severity, crop_indices]
+        batches = DataLoader(
+            TensorDataset(epoch_features, train_y), batch_size=64, shuffle=True,
+            generator=shuffle_generator,
+        )
         model.train()
         for features, labels in batches:
             optimizer.zero_grad(set_to_none=True)
@@ -118,7 +131,8 @@ def fit_head(train_x, train_y, validation_x, validation_y, device, epochs, seed,
             batch_loss.backward()
             optimizer.step()
         scores = metrics(validation_y, predict(model, validation_x, device))
-        print(f"{name} epoch {epoch:02d} | clean validation macro-F1 {scores['macro_f1']:.3f}", flush=True)
+        if verbose:
+            print(f"{name} epoch {epoch:02d} | clean validation macro-F1 {scores['macro_f1']:.3f}", flush=True)
         if scores["macro_f1"] > best_score:
             best_score = scores["macro_f1"]
             best_epoch = epoch
